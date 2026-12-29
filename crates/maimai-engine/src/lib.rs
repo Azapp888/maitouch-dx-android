@@ -3,9 +3,67 @@ pub mod geometry;
 pub mod scoring;
 pub mod simai;
 
+#[cfg(any(feature = "android", target_os = "android"))]
+pub mod jni_bridge;
+
 use engine::{EngineSettings, GameEngine};
 use geometry::{sensor_pos, SENSOR_COUNT};
 use wasm_bindgen::prelude::*;
+
+/// JSON metadata + summary stats for the active chart.
+/// Shared by the wasm-bindgen API and the Android JNI bridge so both emit identical JSON.
+pub(crate) fn chart_info_json(inner: &GameEngine) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct ChartInfo<'a> {
+        title: &'a str,
+        artist: &'a str,
+        difficulty_name: &'a str,
+        level: &'a str,
+        designer: &'a str,
+        bpm: f64,
+        duration: f64,
+        total_notes: usize,
+        break_count: u32,
+        max_dx_score: u32,
+    }
+    let info = ChartInfo {
+        title: &inner.chart.title,
+        artist: &inner.chart.artist,
+        difficulty_name: &inner.chart.difficulty_name,
+        level: &inner.chart.level,
+        designer: &inner.chart.designer,
+        bpm: inner.chart.bpm,
+        duration: inner.chart.duration,
+        total_notes: inner.chart.notes.len(),
+        break_count: inner.score.break_count,
+        max_dx_score: inner.score.max_dx_score,
+    };
+    serde_json::to_string(&info).map_err(|e| e.to_string())
+}
+
+/// JSON geometry of all 33 touch sensors `[x, y, ...]` for rendering the sensor overlay.
+/// Shared by the wasm-bindgen API and the Android JNI bridge so both emit identical JSON.
+pub(crate) fn sensor_meta_json() -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct SensorMeta {
+        index: u8,
+        name: &'static str,
+        x: f32,
+        y: f32,
+    }
+    let items: Vec<SensorMeta> = (0..SENSOR_COUNT as u8)
+        .map(|s| {
+            let p = sensor_pos(s);
+            SensorMeta {
+                index: s,
+                name: geometry::TouchZone { sensor: s }.name(),
+                x: p.x,
+                y: p.y,
+            }
+        })
+        .collect();
+    serde_json::to_string(&items).map_err(|e| e.to_string())
+}
 
 #[wasm_bindgen]
 pub struct WasmMaiEngine {
@@ -41,32 +99,7 @@ impl WasmMaiEngine {
 
     /// Returns JSON metadata + summary stats for the active chart.
     pub fn get_chart_info(&self) -> Result<String, JsValue> {
-        #[derive(serde::Serialize)]
-        struct ChartInfo<'a> {
-            title: &'a str,
-            artist: &'a str,
-            difficulty_name: &'a str,
-            level: &'a str,
-            designer: &'a str,
-            bpm: f64,
-            duration: f64,
-            total_notes: usize,
-            break_count: u32,
-            max_dx_score: u32,
-        }
-        let info = ChartInfo {
-            title: &self.inner.chart.title,
-            artist: &self.inner.chart.artist,
-            difficulty_name: &self.inner.chart.difficulty_name,
-            level: &self.inner.chart.level,
-            designer: &self.inner.chart.designer,
-            bpm: self.inner.chart.bpm,
-            duration: self.inner.chart.duration,
-            total_notes: self.inner.chart.notes.len(),
-            break_count: self.inner.score.break_count,
-            max_dx_score: self.inner.score.max_dx_score,
-        };
-        serde_json::to_string(&info).map_err(|e| JsValue::from_str(&e.to_string()))
+        chart_info_json(&self.inner).map_err(|e| JsValue::from_str(&e))
     }
 
     /// Returns precomputed slide polylines once per chart load/mirror change so per-frame
@@ -104,25 +137,7 @@ impl WasmMaiEngine {
 
     /// Returns static geometry of all 33 touch sensors `[x, y, ...]` for rendering the sensor overlay.
     pub fn get_sensor_layout() -> Result<String, JsValue> {
-        #[derive(serde::Serialize)]
-        struct SensorMeta {
-            index: u8,
-            name: &'static str,
-            x: f32,
-            y: f32,
-        }
-        let items: Vec<SensorMeta> = (0..SENSOR_COUNT as u8)
-            .map(|s| {
-                let p = sensor_pos(s);
-                SensorMeta {
-                    index: s,
-                    name: geometry::TouchZone { sensor: s }.name(),
-                    x: p.x,
-                    y: p.y,
-                }
-            })
-            .collect();
-        serde_json::to_string(&items).map_err(|e| JsValue::from_str(&e.to_string()))
+        sensor_meta_json().map_err(|e| JsValue::from_str(&e))
     }
 }
 
