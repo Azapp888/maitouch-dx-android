@@ -32,6 +32,56 @@ npm run test:rust
 npm run build:all
 ```
 
+## Android 原生工程构建
+
+原生 Android App（Kotlin + Jetpack Compose + SurfaceView/Skia + SoundPool/ExoPlayer + Rust JNI 引擎复用）位于 [`android/`](android/README.md)，与原网页版共用 `crates/maimai-engine` 判定引擎。更详细的模块说明、渲染/输入/数据层文档见 [android/README.md](android/README.md)。
+
+### 环境要求
+
+| 依赖 | 版本 / 说明 |
+| :--- | :--- |
+| JDK | 17 或 21（工程用 Gradle 8.14.3 / AGP 8.13.2 / Kotlin 2.2.21；勿用 JDK 25 运行 Gradle） |
+| Android SDK | Platform 35 或 36（工程 `compileSdk 36`、`targetSdk 35`、`minSdk 26`），Build-Tools 35.0.0+ |
+| Android NDK | 28.2.13676358（仅在重新编译 Rust 引擎 `.so` 时需要） |
+| Gradle | 仓库自带 Wrapper 8.14.3（`android/gradlew` / `gradlew.bat`），无需全局 Gradle |
+| Rust | 仅重编 `.so` 时需要：Rust stable + `rustup target add aarch64-linux-android armv7-linux-androideabi` + `cargo install cargo-ndk --locked` |
+
+### 构建步骤
+
+```powershell
+# 1. 设置环境变量（按各自机器路径调整）
+$env:JAVA_HOME        = '<JDK 17/21 安装目录>'
+$env:ANDROID_HOME     = '<Android SDK 目录>'
+$env:ANDROID_SDK_ROOT = '<Android SDK 目录>'
+
+cd android
+
+# 2. （可选）重新编译 Rust 引擎 .so（arm64-v8a + armeabi-v7a）
+#    仓库已随仓提交预编译的 app/src/main/jniLibs/<abi>/libmaimai_engine.so，
+#    没有 Rust / cargo-ndk 工具链时可直接跳过本步，使用随仓预编译版。
+.\gradlew.bat rust -Pmaitouch.buildRust=true
+
+# 3. 构建 Debug APK
+.\gradlew.bat :app:assembleDebug --console=plain
+#    产物：android\app\build\outputs\apk\debug\app-debug.apk
+
+# 4. 安装到设备 / 模拟器
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+- **Rust 引擎 `.so`**：`app/src/main/jniLibs/<abi>/libmaimai_engine.so` 随仓库提交（与网页版把预编译 WASM 放在 `src/wasm/` 的惯例一致），克隆后无需 Rust 工具链即可构建 APK；有 Rust + cargo-ndk + NDK 时用 `-Pmaitouch.buildRust=true`（或在 `android/gradle.properties` 设 `maitouch.buildRust=true`）调用 `cargo ndk` 重编并覆盖预编译版。JNI 导出位于 `crates/maimai-engine/src/jni_bridge.rs`（`Java_com_maitouch_dx_engine_EngineBridge_*`），不启用 `android` feature 时不影响 WASM 构建。
+- **local.properties**：`android/local.properties` 写有本机 `sdk.dir`（已 gitignore），换机后自行创建，例如 `sdk.dir=C\:\\Androd`。
+- **APK 本体不入库**（`android/app/build/` 已在 gitignore 中）；如需分发可自行上传到 GitHub Release 附件。
+- **单元测试**：`.\gradlew.bat :app:testDebugUnitTest`；若工作区路径含中文导致测试类 `ClassNotFoundException`，可用 `-I <仓库外的 init script>` 把 `buildDirectory` 指到纯 ASCII 路径（详见 [android/README.md](android/README.md)）。
+
+### 原生端功能概览
+
+- **游戏画面**：`SurfaceView` + 独立渲染线程 + `Choreographer` VSync，`lockCanvas`/`Canvas` 平移网页版 `renderer.ts`；皮肤（`assets/skin`，52 张）与音效（`assets/sfx`，13 条）来自 Android assets。
+- **全机型圆盘适配**：`ViewportMapper` 按屏幕可用区（扣除系统栏与挖孔）计算圆盘半径与中心，横竖屏、分屏、小窗、折叠屏尺寸变化时自动重算。
+- **输入**：多指触控（按 `pointerId` 维护 + historical 采样回放）与键盘 `E/D/C/X/Z/A/Q/W`、`1-8`。
+- **音频**：SoundPool 打击音效 + ExoPlayer BGM / BGA 视频（BGA 图层透过圆窗显示）；无音轨的 4 首内置练习谱（`assets/builtin_charts.json`）用静默时钟驱动，离线零配置即可游玩。
+- **数据**：Room 存曲库与个人最佳成绩、DataStore 存设置与收藏；支持 SAF 导入 `.zip`/`maidata.txt`、远端曲库索引与 256 KB Range 试听。
+
 ## EdgeOne Pages / Cloudflare Pages 部署
 
 仓库已包含 Rust 源码（`crates/maimai-engine/`）与预编译 WASM（`src/wasm/`），静态托管平台只需 Node.js 即可完成构建：

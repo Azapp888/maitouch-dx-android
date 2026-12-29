@@ -1,0 +1,20 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+app/build/
+captures/
+.cxx/
+*.iml
+.idea/
+local.properties
+
+# Rust engine prebuilt libs (produced by `./gradlew rust` / cargo-ndk).
+# The prebuilt arm64-v8a / armeabi-v7a .so are committed (same convention as the
+# prebuilt WASM in src/wasm/), so the app builds without a Rust toolchain.
+app/src/main/jniLibs/
+!app/src/main/jniLibs/
+!app/src/main/jniLibs/**
+
+# Logs
+*.log

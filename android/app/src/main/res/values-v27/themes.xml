@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 27+: let the window extend into the display cutout area (full-screen cabinet). -->
+    <style name="Theme.MaiTouch" parent="Theme.MaiTouch.Base">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>
