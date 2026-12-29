@@ -197,19 +197,38 @@ class SongRepository(
     }
 
     /**
-     * Resolves the maidata text for [song]: inline text when present, otherwise fetches from
-     * `remoteMaidataUrl` resolved against [mediaBase] (the `remote_library_url` setting) and
-     * caches the result in Room.
+     * Resolves the maidata text for [song]: inline text when present, then the bundled offline
+     * chart pack `assets/charts/<id>.txt` (all official catalog charts), otherwise fetches from
+     * `remoteMaidataUrl` resolved against [mediaBase] (the `remote_library_url` setting).
+     * Every fetched chart is cached in Room.
      */
     suspend fun resolveMaidata(song: LibrarySong, mediaBase: String): String {
         if (song.maidata.isNotBlank()) return song.maidata
+        val bundled = readBundledChart(song.id)
+        if (!bundled.isNullOrBlank()) {
+            cacheMaidata(song, bundled)
+            return bundled
+        }
         val url = RemoteRepo.resolveUrl(song.remoteMaidataUrl, mediaBase)
             ?: throw MaiTouchException("未配置远端媒体地址（设置 → 远端曲库地址）")
         val text = remote.fetchMaidata(url)
         if (text.isBlank()) throw MaiTouchException("远程谱面为空: $url")
+        cacheMaidata(song, text)
+        return text
+    }
+
+    /** Offline chart pack: `assets/charts/<catalogId>.txt` (1422 official charts, ~14 MB raw). */
+    private suspend fun readBundledChart(songId: String): String? = withContext(Dispatchers.IO) {
+        val catalogId = songId.removePrefix("remote-")
+        runCatching {
+            appContext.assets.open("$CHARTS_ASSET_DIR/$catalogId.txt")
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.getOrNull()
+    }
+
+    private suspend fun cacheMaidata(song: LibrarySong, text: String) {
         val entity = songDao.findById(song.id)
         if (entity != null) songDao.upsert(entity.copy(maidata = text))
-        return text
     }
 
     /** Absolute track URL for a remote song given the configured media base; null if unavailable. */
@@ -234,6 +253,7 @@ class SongRepository(
 
     companion object {
         const val CATALOG_ASSET = "catalog.json"
+        const val CHARTS_ASSET_DIR = "charts"
 
         @Volatile
         private var INSTANCE: SongRepository? = null

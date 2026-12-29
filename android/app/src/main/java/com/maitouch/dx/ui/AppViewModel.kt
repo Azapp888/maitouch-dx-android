@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.maitouch.dx.audio.AudioEngine
 import com.maitouch.dx.data.LibrarySong
+import com.maitouch.dx.data.MediaRoutes
 import com.maitouch.dx.data.PersonalBest
 import com.maitouch.dx.data.PlayerSettings
 import com.maitouch.dx.data.RemoteRepo
@@ -17,6 +18,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -89,6 +91,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toast("内置曲库初始化失败: ${t.message}", true)
             } finally {
                 _libraryReady.value = true
+            }
+        }
+        // Original-server default: when the user has not set a custom media base, probe the
+        // original MaiTouch DX routes (CN → INTL) and persist the reachable one.
+        viewModelScope.launch {
+            try {
+                val stored = repo.settingsStore.settings.first()
+                if (stored.remoteLibraryUrl.isBlank()) {
+                    val detected = MediaRoutes.detect()
+                    if (detected != null) {
+                        updateSettings { it.copy(remoteLibraryUrl = detected) }
+                        Log.i(TAG, "media route detected: $detected")
+                    } else {
+                        Log.w(TAG, "media route detection failed (offline?)")
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "media route detection error", t)
             }
         }
     }

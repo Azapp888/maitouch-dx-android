@@ -169,6 +169,13 @@ class RemoteRepo(private val client: OkHttpClient = DEFAULT_CLIENT) {
         const val PREVIEW_MAX_BYTES: Int = 262_144
 
         val DEFAULT_CLIENT: OkHttpClient = OkHttpClient.Builder()
+            // The original CN media route sits behind a WAF that 403s non-browser User-Agents.
+            .addInterceptor { chain ->
+                val request = chain.request().newBuilder()
+                    .header("User-Agent", MediaRoutes.BROWSER_UA)
+                    .build()
+                chain.proceed(request)
+            }
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

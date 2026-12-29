@@ -81,6 +81,8 @@ adb install -r app\build\outputs\apk\debug\app-debug.apk
 - **输入**：多指触控（按 `pointerId` 维护 + historical 采样回放）与键盘 `E/D/C/X/Z/A/Q/W`、`1-8`。
 - **音频**：SoundPool 打击音效 + ExoPlayer BGM / BGA 视频（BGA 图层透过圆窗显示）；无音轨的 4 首内置练习谱（`assets/builtin_charts.json`）用静默时钟驱动，离线零配置即可游玩。
 - **数据**：Room 存曲库与个人最佳成绩、DataStore 存设置与收藏；支持 SAF 导入 `.zip`/`maidata.txt`、远端曲库索引与 256 KB Range 试听。
+- **全量谱面离线内置**：`assets/charts/<id>.txt` 内置全部 1422 首官方谱面的 `maidata.txt`（从原版媒体服务器全量抓取，约 14 MB 原文 / 4.3 MB 压缩），选曲后本地解析谱面，无需联网；曲绘 / BGM / BGA 默认走原版服务器。
+- **原版媒体服务器开箱即用**：首次启动自动探测原版 MaiTouch DX 线路并写入「远端曲库地址」——大陆线路 `https://pan.MiaM1ku.cn/op/d/Public/maimai`（WAF 要求浏览器 User-Agent，OkHttp 与 ExoPlayer 已统一带浏览器 UA）→ 海外线路 `https://panint.MiaM1ku.cn/op/d/Public/maimai`；用户手动填写的自定义地址优先，不会被覆盖。原版媒体根目录取自原网页版线上包 `https://mai.miam1ku.cn` 的 `media_route` 配置。
 
 ## EdgeOne Pages / Cloudflare Pages 部署
 

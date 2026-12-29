@@ -17,6 +17,8 @@ android/
         ├── assets/skin/*.png       # 官方皮肤纹理（照搬 public/skin）
         ├── assets/sfx/*.mp3        # 打击音效（照搬 public/sfx）
         ├── assets/catalog.json     # 曲库目录
+        ├── assets/charts/*.txt     # 全量 1422 首官方谱面 maidata（离线内置）
+        ├── assets/builtin_charts.json  # 4 首内置练习谱
         ├── jniLibs/<abi>/libmaimai_engine.so  # 随仓预编译 Rust 引擎（arm64-v8a / armeabi-v7a）
         ├── res/…                   # 主题、图标、字符串
         └── java/com/maitouch/dx/
@@ -142,6 +144,16 @@ view.onResume(); view.onPause(); view.onDestroy()
 - 练习谱没有音轨（web 用 WebAudio `synthPreset` 合成 BGM），原生使用 `GameSession.SilentClock` 静默时钟驱动，判定/音效/渲染/结算/PB 全链路照常工作。
 - `resetBundledCatalog()`（设置 → 重载内置曲库）会同时重播官谱目录与内置练习谱。
 - 单元测试：`data/BuiltinChartsTest.kt`（id/难度/preset/内联 maidata 校验）。
+
+## 全量谱面离线内置 + 原版媒体服务器默认线路
+
+- **谱面全量内置**：`assets/charts/<id>.txt` 内置全部 1422 首官方谱面的 `maidata.txt`（从原版媒体服务器 `pan.MiaM1ku.cn` / `panint.MiaM1ku.cn` 全量抓取，约 14 MB 原文 / 4.3 MB 压缩）。`SongRepository.resolveMaidata()` 优先读内置谱面并回写 Room 缓存，因此官谱无需联网即可加载/解析（曲绘 / BGM / BGA 仍走媒体服务器；离线时静默时钟照样可玩）。
+- **原版媒体服务器默认线路**（`data/MediaRoutes.kt`，移植自原网页版 `Vt`/`Nt` 媒体根目录与 `Vs(media_route)` 自动选线）：
+  - 大陆：`https://pan.MiaM1ku.cn/op/d/Public/maimai`（WAF 会 403 非浏览器 UA → OkHttp 拦截器与 ExoPlayer `DefaultHttpDataSource` 统一带浏览器 UA）
+  - 海外：`https://panint.MiaM1ku.cn/op/d/Public/maimai`
+  - `MainViewModel` 启动时若「远端曲库地址」为空则依次探测大陆 → 海外线路并写回设置；用户手动填写的地址优先、不会被覆盖。
+- 实测（MuMu vivo 模拟器，1920×1080 横屏）：启动即探测到大陆线路；选官方曲「死ぬな！」→ 本地谱面加载、曲绘从原版服务器加载、BGM/BGA 流式播放 0:05/2:08、无异常日志。
+- 说明：音频（约 4.5 GB）与 PV（约 5 GB）全量约 11.6 GB，不适合打进 APK，故按原网页版做法流式播放；全量 1422 首谱面已内置。
 
 ## 集成冒烟验证（t6，模拟器实测）
 

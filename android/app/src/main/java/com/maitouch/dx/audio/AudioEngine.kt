@@ -15,7 +15,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import com.maitouch.dx.data.MediaRoutes
 import com.maitouch.dx.data.PlayerSettings
 import java.io.File
 import kotlin.math.abs
@@ -278,6 +284,20 @@ class AudioEngine private constructor(context: Context) {
 
     // ================================================================== BGM API
 
+    /**
+     * Remote media (audio + BGA) goes through [DefaultHttpDataSource] with the browser UA:
+     * the original CN route (`pan.MiaM1ku.cn`) 403s ExoPlayer's default User-Agent. Local file
+     * URIs still work because [DefaultDataSource] wraps the http factory.
+     */
+    @androidx.annotation.OptIn(UnstableApi::class)
+    private fun browserMediaSourceFactory(): MediaSource.Factory {
+        val http = DefaultHttpDataSource.Factory()
+            .setUserAgent(MediaRoutes.BROWSER_UA)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(30_000)
+        return DefaultMediaSourceFactory(DefaultDataSource.Factory(appContext, http))
+    }
+
     @MainThread
     private fun ensureBgmPlayer(): ExoPlayer? {
         if (!isMainThread()) return null
@@ -288,6 +308,7 @@ class AudioEngine private constructor(context: Context) {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build()
             val player = ExoPlayer.Builder(appContext)
+                .setMediaSourceFactory(browserMediaSourceFactory())
                 .setAudioAttributes(attrs, /* handleAudioFocus = */ true)
                 .setHandleAudioBecomingNoisy(true)
                 .build()
@@ -498,7 +519,9 @@ class AudioEngine private constructor(context: Context) {
         if (!isMainThread()) return null
         bgaPlayer?.let { return it }
         return try {
-            val player = ExoPlayer.Builder(appContext).build()
+            val player = ExoPlayer.Builder(appContext)
+                .setMediaSourceFactory(browserMediaSourceFactory())
+                .build()
             player.volume = 0f // the web <video muted>
             player.repeatMode = Player.REPEAT_MODE_OFF
             player.addListener(object : Player.Listener {
