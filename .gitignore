@@ -1,0 +1,17 @@
+node_modules/
+dist/
+crates/maimai-engine/target/
+/data/
+.venv-pipeline/
+scripts/*.py
+scripts/__pycache__/
+HANDOFF.md
+.env
+.env.local
+.DS_Store
+.agent-teams/
+local.properties
+android/.gradle/
+android/build/
+android/app/build/
+*.iml
