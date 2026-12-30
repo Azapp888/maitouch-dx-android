@@ -35,8 +35,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Edge-to-edge: the Compose canvas (MaiBackdrop / GameScreen) owns every pixel; the window
+        // background matches the ink canvas bottom colour (MaiColors.BgBottom) so cutout / gesture
+        // areas never flash white or a mismatched navy.
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.setBackgroundDrawable(ColorDrawable(0xFF060A14.toInt()))
+        window.setBackgroundDrawable(ColorDrawable(0xFF04070F.toInt()))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -64,6 +67,9 @@ class MainActivity : ComponentActivity() {
     private fun applyImmersive() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
+        // Dark Maicity canvas → always light system icons on transient bars.
+        controller.isAppearanceLightStatusBars = false
+        controller.isAppearanceLightNavigationBars = false
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }

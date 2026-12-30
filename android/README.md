@@ -172,3 +172,32 @@ AVD `maitouch_api37`（Android 37.1 x86_64，16KB page，arm64 经 native bridge
 
 说明：模拟器为软件渲染（SwiftShader）+ ARM 转译，帧率仅 16–20 FPS；`dt` 按网页版规则夹在 50 ms 内，
 因此 AUTO 在极低帧率下出现 1 个 Miss（100.0909% 而非 101%）。真机 60 FPS 预期 101%；这属于模拟器环境限制，非逻辑问题。
+
+## 2026-12-30 本轮改进：UI 重构 / 帧率优化 / BGA 圆窗修复
+
+三线并行改动（MuMu vivo 模拟器 1920×1080 横屏 + 144Hz 实测验证）：
+
+### UI 视觉重构（Impeccable 级）
+- 新设计系统 `ui/MaiTheme.kt`（MaiColors 三级画布/表面/文字 + Gold/Brand 渐变、MaiSpace 4dp 栅格、MaiRadius、MaiMotion 弹性曲线、MaiType 15 角色 Typography）与 `ui/MaiComponents.kt`（MaiBackdrop/GlassPanel/MaiPill/MaiButton/MaiSegmentedRow/MaiSliderRow/MaiSwitchRow 等）。
+- 选歌页双栏（browse + stage hero 卡、筛选/统计/长按即玩）、游玩页横屏三栏（状态栏 + playfield + 控制栏）、结算页双栏（hero 卡 + 指标网格 + 判定明细）、设置页双列独立滚动；全部字段/文案/就读规则保留。
+- `MainActivity` 窗口背景/系统栏对齐画布，保持 edge-to-edge 沉浸式。
+
+### 渲染帧率优化（25-30 FPS → 142+ FPS @144Hz）
+- `game/GameSurfaceView.kt`：lockHardwareCanvas 直写硬件画布 + `setFrameRate(144)` 帧率提示 + Choreographer vsync 稳定步进。
+- `game/MaiRenderer.kt`：Paint/对象池化、常量色表；修复 `setFillColor/setStrokeColor` 内嵌 alpha 相乘被 `Paint.setAlpha` 覆盖的问题（BGA 暗化层此前从不透明的原版 bug）。
+- 新增 `game/FrameProfiler.kt`（debug 打点 `logcat tag MaiPerf`，每 180 帧汇总 fps/step/lock/draw/unlock）与 `game/BgaFrameCapture.kt`（PixelCopy 读帧 + HWUI 重上传）。
+- 实测（死ぬな！ EXP autoplay）：HUD 146 FPS；MaiPerf 5s 窗口 fps=142.2 / unlock=0.91ms / total=7.03ms（基线 25-30 FPS、unlock≈29ms）。注意：模拟器主机窗口被遮挡/失前台时会被系统钳制至 11-30 FPS（环境因素，置前即恢复）。
+
+### BGA 视频框与圆形玻璃窗匹配修复
+- `ui/GameScreen.kt`：BgaSurfaceHost 16:9 视频层 + 横屏两侧不透明栏遮挡溢出，视频画面只从中央圆形玻璃窗透出（基线：圆窗外两侧出现矩形视频条）。
+
+### 引擎 step / JNI / 快照序列化优化
+- 新增 `crates/maimai-engine/src/snapshot_bin.rs`：小端二进制 FrameSnapshot 布局 v1（magic/version/length 校验），`jni_bridge.rs` 增加 `stepInto(...)` 直写 direct ByteBuffer（负值返回所需容量可扩容重试）与 `getPerfStats()`；原 `step()` JSON 契约保留（旧 .so 自动回退）。
+- `engine.rs`：`NoteRuntime: Copy`、step_autoplay/step_interactive 就地读谱（不再每帧 clone 全谱）。
+- `SnapshotParser.kt` 新增 `parseFrameBinary`（零 JSON，仅 2 个短字符串分配）；`GameLoop.kt` 优先 stepInto+binary，onSounds/onFrame/onFinished 移出 engineLock。
+- 实测（MaiPerfEngine tag，每 180 帧）：Kotlin 解析 0.38-0.63ms（JSON 1.6-2.2KB）→ 0.056ms（binary ≈445-562B，5-9 倍）；native step 0.14-0.24ms → 0.033ms；同渲染器 FPS 118-128 → 137-145。
+- 新增单测 `game/SnapshotParserBinaryTest`（4 项）与 `crates/maimai-engine/examples/{perf_bench,trace_hash,snapshot_fixture}.rs`。
+
+### 集成验证（MuMu 1920×1080 横屏 144Hz）
+- `clean :app:assembleDebug --no-build-cache` 构建通过（APK dex 校验含全部新类）；`testDebugUnitTest` 53/53 通过（新增 binary 协议 4 项）。
+- 冷启动无崩溃、无 FATAL；选歌/游玩/设置/结算新 UI 冒烟通过；完整 AUTO 一局 SSS+ 101.0000% / AP+ / DX 1,131/1,131，判定明细（TAP 269 / HOLD 48 / SLIDE 45 / BREAK 15）全部 CRITICAL PERFECT。
