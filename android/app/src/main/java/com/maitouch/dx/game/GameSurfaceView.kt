@@ -5,14 +5,17 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.AttributeSet
 import android.util.Log
 import android.view.Choreographer
+import android.view.Display
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -36,11 +39,14 @@ import android.view.WindowInsets
  *
  * BGA options
  *  (a) Transparent-hole mode (matches the web DOM `<video>` underlay):
- *        setTransparentHole(true) BEFORE attach; place a BGA SurfaceView (media3 PlayerView)
- *        behind this view in the same window (e.g. Box { AndroidView(bga) ; AndroidView(game) }).
- *        The view is setZOrderMediaOverlay(true) + PixelFormat.TRANSLUCENT, so its surface sits
- *        on top of the BGA surface but still behind the window — Compose HUD composables drawn in
- *        the window remain above everything and the circular 1.125R window stays see-through.
+ *        setTransparentHole(true) BEFORE attach; place a BGA SurfaceView (BgaSurfaceHost, its
+ *        surface cropped to the playfield box) behind this view in the same window
+ *        (Box { AndroidView(bga) ; AndroidView(game) }). The view is
+ *        setZOrderMediaOverlay(true) + PixelFormat.TRANSLUCENT: its surface sits above the BGA
+ *        surface but still behind the window. The 1.125R circular window is transparent and the
+ *        opaque housing (static layer) masks everything else, so the video can only appear
+ *        inside the glass circle. Compose HUD drawn after the surface in the window remains
+ *        above everything (the centred pause prompt is visible over the circle).
  *  (b) Bitmap mode (default): setBgaFrameProvider { bitmap } — the renderer draws the bitmap
  *        center-cropped inside the circular window beneath the notes (e.g. a decoded video frame
  *        or jacket art). With no provider a dark glass gradient fills the window.
@@ -53,6 +59,8 @@ class GameSurfaceView @JvmOverloads constructor(
 
     private companion object {
         const val TAG = "MaiSurfaceView"
+        const val PERF_TAG = "MaiPerf"
+        const val PERF_WINDOW_NS = 5_000_000_000L
     }
 
     private var loop: GameLoop? = null
@@ -71,6 +79,16 @@ class GameSurfaceView @JvmOverloads constructor(
     private var renderHandler: Handler? = null
     @Volatile private var choreographer: Choreographer? = null
     private var lastFrameNanos = 0L
+
+    // ---- perf instrumentation (logcat tag "MaiPerf", one summary line every PERF_WINDOW_NS) ----
+    private var perfStartNs = 0L
+    private var perfFrames = 0
+    private var perfStepNs = 0L
+    private var perfLockNs = 0L
+    private var perfDrawNs = 0L
+    private var perfUnlockNs = 0L
+    private var perfIntervalNs = 0L
+    private var perfPrevFrameNs = 0L
 
     // ---- layout / insets state ----
     @Volatile private var insetsPx: InsetsPx = InsetsPx.ZERO
@@ -101,6 +119,7 @@ class GameSurfaceView @JvmOverloads constructor(
         r.bgaFrameProvider = bgaProvider
         renderer = r
         if (!transparentHoleRequested) holder.setFormat(PixelFormat.OPAQUE)
+        Log.i("MaiPerf", "attach providerSet=${bgaProvider != null} transparentHole=$transparentHoleRequested")
 
         gameLoop.onSlidePathsChanged = { paths -> r.setSlidePaths(paths) }
         r.setSlidePaths(gameLoop.slidePaths)
@@ -228,7 +247,33 @@ class GameSurfaceView @JvmOverloads constructor(
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
+        requestHighRefreshRate(holder)
         startRenderThreadIfNeeded()
+    }
+
+    /**
+     * Asks the display for its highest supported refresh rate on our surface (API 30+). Without
+     * this some devices / emulators keep the display pinned to a low rate (e.g. 15 Hz when the
+     * emulator window is not foreground), which caps the render loop at that vsync.
+     */
+    private fun requestHighRefreshRate(holder: SurfaceHolder) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+            val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+            val best = display.supportedModes.maxByOrNull { it.refreshRate } ?: return
+            val rate = best.refreshRate
+            if (!rate.isFinite() || rate <= 0f) return
+            val compat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE
+            } else {
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+            }
+            holder.surface.setFrameRate(rate, compat)
+            Log.i(TAG, "requested display frame rate ${rate}Hz")
+        } catch (t: Throwable) {
+            Log.w(TAG, "setFrameRate failed: ${t.message}")
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -256,6 +301,14 @@ class GameSurfaceView @JvmOverloads constructor(
         renderHandler = handler
         running = true
         lastFrameNanos = 0L
+        perfStartNs = 0L
+        perfPrevFrameNs = 0L
+        perfFrames = 0
+        perfStepNs = 0L
+        perfLockNs = 0L
+        perfDrawNs = 0L
+        perfUnlockNs = 0L
+        perfIntervalNs = 0L
         handler.post {
             try {
                 val ch = Choreographer.getInstance()
@@ -299,6 +352,7 @@ class GameSurfaceView @JvmOverloads constructor(
     }
 
     private fun drawFrame(frameTimeNanos: Long) {
+        val frameStartNs = System.nanoTime()
         val lp = loop ?: return
         val r = renderer ?: return
 
@@ -317,6 +371,7 @@ class GameSurfaceView @JvmOverloads constructor(
             Log.e(TAG, "step failed", t)
             lp.lastSnapshot
         }
+        val stepEndNs = System.nanoTime()
 
         // 2. Sync sensor labels lazily (list identity change).
         val sensors = lp.sensors
@@ -325,15 +380,19 @@ class GameSurfaceView @JvmOverloads constructor(
             r.setSensors(sensors)
         }
 
-        // 3. Draw the frame.
+        // 3. Draw the frame. Hardware canvas (API 26+) renders through HWUI/Skia on the GPU —
+        //    the previous lockCanvas() software path rasterised a full 1080p frame on the CPU.
         if (!holder.surface.isValid) return
         var canvas: Canvas? = null
         try {
-            canvas = holder.lockCanvas()
+            canvas = holder.lockHardwareCanvas()
         } catch (t: Throwable) {
-            Log.w(TAG, "lockCanvas failed: ${t.message}")
+            Log.w(TAG, "lockHardwareCanvas failed: ${t.message}")
         }
         val c = canvas ?: return
+        val lockEndNs = System.nanoTime()
+        var renderEndNs = lockEndNs
+        var unlockEndNs = lockEndNs
         try {
             val m = lp.mapper
             val scale = m.densityScale
@@ -341,6 +400,7 @@ class GameSurfaceView @JvmOverloads constructor(
             c.scale(scale, scale)
             r.render(c, snap, lp.settings, lp.input.visualTouches(), showKeyHints)
             c.restore()
+            renderEndNs = System.nanoTime()
         } catch (t: Throwable) {
             Log.e(TAG, "render failed", t)
         } finally {
@@ -349,6 +409,54 @@ class GameSurfaceView @JvmOverloads constructor(
             } catch (t: Throwable) {
                 Log.w(TAG, "unlockCanvasAndPost failed: ${t.message}")
             }
+            unlockEndNs = System.nanoTime()
+        }
+        recordPerf(frameStartNs, stepEndNs, lockEndNs, renderEndNs, unlockEndNs)
+    }
+
+    /** Accumulates per-frame phase timings and logs an average breakdown every 5 seconds. */
+    private fun recordPerf(
+        frameStartNs: Long,
+        stepEndNs: Long,
+        lockEndNs: Long,
+        renderEndNs: Long,
+        unlockEndNs: Long,
+    ) {
+        if (perfStartNs == 0L) {
+            perfStartNs = frameStartNs
+            perfPrevFrameNs = frameStartNs
+            return
+        }
+        if (perfPrevFrameNs != 0L) perfIntervalNs += frameStartNs - perfPrevFrameNs
+        perfPrevFrameNs = frameStartNs
+        perfStepNs += (stepEndNs - frameStartNs).coerceAtLeast(0L)
+        perfLockNs += (lockEndNs - stepEndNs).coerceAtLeast(0L)
+        perfDrawNs += (renderEndNs - lockEndNs).coerceAtLeast(0L)
+        perfUnlockNs += (unlockEndNs - renderEndNs).coerceAtLeast(0L)
+        perfFrames++
+        val elapsed = unlockEndNs - perfStartNs
+        if (elapsed >= PERF_WINDOW_NS && perfFrames > 0) {
+            val n = perfFrames.toFloat()
+            val fps = if (perfIntervalNs > 0L) n * 1_000_000_000.0 / perfIntervalNs else 0.0
+            Log.i(
+                PERF_TAG,
+                String.format(
+                    java.util.Locale.US,
+                    "frames=%d fps=%.1f step=%.2fms lock=%.2fms draw=%.2fms unlock=%.2fms total=%.2fms interval=%.2fms",
+                    perfFrames, fps,
+                    perfStepNs / n / 1e6, perfLockNs / n / 1e6, perfDrawNs / n / 1e6,
+                    perfUnlockNs / n / 1e6, elapsed / n / 1e6,
+                    if (perfFrames > 0) perfIntervalNs / n / 1e6 else 0.0,
+                )
+            )
+            perfStartNs = unlockEndNs
+            perfPrevFrameNs = unlockEndNs
+            perfFrames = 0
+            perfStepNs = 0L
+            perfLockNs = 0L
+            perfDrawNs = 0L
+            perfUnlockNs = 0L
+            perfIntervalNs = 0L
         }
     }
 

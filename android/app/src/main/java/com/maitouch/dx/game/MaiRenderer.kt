@@ -16,6 +16,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.util.Log
 import com.maitouch.dx.data.CenterDisplayMode
 import com.maitouch.dx.data.PlayerSettings
 import java.util.Locale
@@ -83,6 +84,29 @@ class MaiRenderer(
         val BUTTON_KEYS: Array<String> = InputDispatcher.BUTTON_KEYS
 
         private const val TWO_PI = (Math.PI * 2.0).toFloat()
+
+        private const val SLIDE_MAP_SIZE = 1024
+        private const val GUIDE_BUCKETS = 32
+        private const val EMPTY_KEY = Long.MIN_VALUE
+
+        // Hot-path ARGB colors (previously Color.parseColor(hex) on every note / effect / frame).
+        private val COL_YELLOW = 0xFFFDE047.toInt()
+        private val COL_ORANGE = 0xFFFB923C.toInt()
+        private val COL_GREEN = 0xFF4ADE80.toInt()
+        private val COL_PINK = 0xFFF472B6.toInt()
+        private val COL_CYAN = 0xFF38BDF8.toInt()
+        private val COL_WHITE = 0xFFFFFFFF.toInt()
+        private val COL_SLATE = 0xFF94A3B8.toInt()
+        private val COL_DARK = 0xFF0F172A.toInt()
+        private val COL_TAP_PINK = 0xFFFF5CA8.toInt()
+        private val COL_TAP_ORANGE = 0xFFFF5500.toInt()
+        private val COL_SLIDE_ORANGE = 0xFFFF6B1A.toInt()
+        private val COL_MINT = 0xFF22D3EE.toInt()
+        private val COL_TANGERINE = 0xFFF97316.toInt()
+
+        /** Open-addressing key for the per-frame slide-head counter: button in high bits, tick in low. */
+        private fun slideKey(button: Int, time: Double): Long =
+            (button.toLong() shl 40) or (Math.round(time * 200.0) and 0xFFFFFFFFFFL)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -119,6 +143,30 @@ class MaiRenderer(
 
     @Volatile private var sensors: List<SensorMeta> = emptyList()
     private val sensorPolys = ArrayList<SensorPoly>(33)
+    private var skinsPreloaded = false
+
+    // ---- per-frame allocation-free caches (rebuilt only on layout / content change) ----
+    private val holeClip = Path()
+    private val bgaClip = Path()
+    private val starPath = Path()
+    private val chevronPath = Path()
+    private val touchTriPath = Path()
+    private var glassShader: RadialGradient? = null
+    private val buttonPaths: Array<Path?> = arrayOfNulls(8)
+    private var buttonPathR = -1f
+    private var buttonPathCx = -1f
+    private var buttonPathCy = -1f
+
+    // Primitive long→int counter map (slide head count per button+tick) reused every frame:
+    // open addressing, cleared with a fill of the key array. Avoids per-note String keys.
+    private val slideCountKeys = LongArray(SLIDE_MAP_SIZE)
+    private val slideCountVals = IntArray(SLIDE_MAP_SIZE)
+
+    // Reusable "each" guide-arc buckets (was a LinkedHashMap + lists allocated every frame).
+    private val guideKeys = LongArray(GUIDE_BUCKETS)
+    private val guideBuckets: Array<ArrayList<RenderNote>> = Array(GUIDE_BUCKETS) { ArrayList(8) }
+    private val guidePresent = BooleanArray(8)
+    private var guideCount = 0
 
     // Offscreen static layer + HUD
     private var staticLayer: Bitmap? = null
@@ -134,18 +182,19 @@ class MaiRenderer(
     private var height = 0f
 
     // Per-frame buffers
-    private val ledFlashColor = arrayOfNulls<String>(8)
+    private val ledFlashColor = IntArray(8)
+    private val ledFlashSet = BooleanArray(8)
     private val ledFlashAlpha = FloatArray(8)
     private val slidesBuf = ArrayList<RenderNote>()
     private val holdsBuf = ArrayList<RenderNote>()
     private val touchBuf = ArrayList<RenderNote>()
     private val tapsBuf = ArrayList<RenderNote>()
-    private val doubleStarKeys = HashSet<String>()
-    private val slideHeadCounts = HashMap<String, Int>()
 
     // Smooth FPS meter
     private var fpsSmooth = 60f
     private var lastFpsStamp = 0L
+    private var bgaDiagTotal = 0
+    private var bgaDiagNull = 0
 
     // Reusable paints
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -177,6 +226,8 @@ class MaiRenderer(
 
     /** Pre-decodes every skin texture (call once from the render thread). */
     fun preloadSkins() {
+        if (skinsPreloaded) return
+        skinsPreloaded = true
         for (key in ALL_SKIN_KEYS) getSkin(key)
     }
 
@@ -255,6 +306,32 @@ class MaiRenderer(
         lastHudKey = ""
         hudBitmap?.let { if (!it.isRecycled) it.recycle() }
         hudBitmap = null
+
+        // Baked once per layout: the circular hole clip, the dark-glass fallback shader and the
+        // 8 arcade button shapes (previously rebuilt with Path objects on every frame).
+        val cx = mapper.centerX
+        val cy = mapper.centerY
+        val R = mapper.ringRadius
+        val screenR = mapper.screenRadius
+        holeClip.reset()
+        holeClip.addCircle(cx, cy, screenR, Path.Direction.CW)
+        bgaClip.reset()
+        bgaClip.addCircle(cx, cy, screenR, Path.Direction.CW)
+        glassShader = RadialGradient(
+            cx, cy, screenR,
+            intArrayOf(rgb("#13203A"), rgb("#070C18")),
+            floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
+        )
+        if (buttonPaths[0] == null || buttonPathR != R || buttonPathCx != cx || buttonPathCy != cy) {
+            buttonPathR = R
+            buttonPathCx = cx
+            buttonPathCy = cy
+            for (i in 0 until 8) {
+                val a0 = (-Math.PI / 2 + i * (Math.PI / 4) + BTN_HALF_GAP.toDouble()).toFloat()
+                val a1 = (-Math.PI / 2 + (i + 1) * (Math.PI / 4) - BTN_HALF_GAP.toDouble()).toFloat()
+                buttonPaths[i] = buildCurvedButtonPath(cx, cy, R * BTN_INNER_R, R * BTN_OUTER_R, a0, a1)
+            }
+        }
         staticDirty = true
     }
 
@@ -392,7 +469,36 @@ class MaiRenderer(
     // Color / draw helpers
     // ---------------------------------------------------------------------------------------
 
-    private fun rgb(hex: String): Int = Color.parseColor(hex)
+    /** Hex → ARGB, resolved by a constant `when` table (no per-call parseColor / no String parsing). */
+    private fun rgb(hex: String): Int = when (hex) {
+        "#070C18" -> 0xFF070C18.toInt()
+        "#0f172a" -> 0xFF0F172A.toInt()
+        "#13203A" -> 0xFF13203A.toInt()
+        "#22d3ee" -> 0xFF22D3EE.toInt()
+        "#334155" -> 0xFF334155.toInt()
+        "#38bdf8" -> 0xFF38BDF8.toInt()
+        "#475569" -> 0xFF475569.toInt()
+        "#4ade80" -> 0xFF4ADE80.toInt()
+        "#94a3b8" -> 0xFF94A3B8.toInt()
+        "#c5d0e4" -> 0xFFC5D0E4.toInt()
+        "#dbe3f1" -> 0xFFDBE3F1.toInt()
+        "#e0f2fe" -> 0xFFE0F2FE.toInt()
+        "#e2e8f0" -> 0xFFE2E8F0.toInt()
+        "#eef2fa" -> 0xFFEEF2FA.toInt()
+        "#f472b6" -> 0xFFF472B6.toInt()
+        "#f4f6fb" -> 0xFFF4F6FB.toInt()
+        "#f8fafc" -> 0xFFF8FAFC.toInt()
+        "#f97316" -> 0xFFF97316.toInt()
+        "#facc15" -> 0xFFFACC15.toInt()
+        "#fb7185" -> 0xFFFB7185.toInt()
+        "#fb923c" -> 0xFFFB923C.toInt()
+        "#fde047" -> 0xFFFDE047.toInt()
+        "#ff5500" -> 0xFFFF5500.toInt()
+        "#ff5ca8" -> 0xFFFF5CA8.toInt()
+        "#ff6b1a" -> 0xFFFF6B1A.toInt()
+        "#ffffff" -> 0xFFFFFFFF.toInt()
+        else -> Color.parseColor(hex)
+    }
     private fun argb(a: Float, r: Int, g: Int, b: Int): Int =
         Color.argb((a.coerceIn(0f, 1f) * 255f).roundToInt(), r, g, b)
 
@@ -401,7 +507,10 @@ class MaiRenderer(
     private fun setFillColor(color: Int, alpha: Float = 1f): Paint {
         fillPaint.shader = null
         fillPaint.color = color
-        fillPaint.alpha = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
+        // Multiply the caller's alpha with the color's own embedded alpha. Paint.setAlpha()
+        // REPLACES the ARGB alpha byte, so a plain assignment clobbered argb(...) colors —
+        // e.g. the BGA dim rgba(6,10,18,bg_dim) was drawn fully opaque, hiding the video.
+        fillPaint.alpha = (((color ushr 24)) * alpha.coerceIn(0f, 1f)).roundToInt().coerceIn(0, 255)
         return fillPaint
     }
 
@@ -410,7 +519,7 @@ class MaiRenderer(
         strokePaint.pathEffect = null
         strokePaint.strokeCap = Paint.Cap.BUTT
         strokePaint.color = color
-        strokePaint.alpha = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
+        strokePaint.alpha = (((color ushr 24)) * alpha.coerceIn(0f, 1f)).roundToInt().coerceIn(0, 255)
         strokePaint.strokeWidth = width
         return strokePaint
     }
@@ -434,6 +543,35 @@ class MaiRenderer(
 
     private fun drawCircleStroke(canvas: Canvas, x: Float, y: Float, r: Float, color: Int, width: Float, alpha: Float = 1f) {
         canvas.drawCircle(x, y, r, setStrokeColor(color, width, alpha))
+    }
+
+    // ---- per-frame primitive slide-head counter (open addressing, no allocation) ----
+
+    private fun slideCountInc(key: Long) {
+        var idx = (key xor (key ushr 32)).toInt() and (SLIDE_MAP_SIZE - 1)
+        while (true) {
+            val k = slideCountKeys[idx]
+            if (k == key) {
+                slideCountVals[idx] = slideCountVals[idx] + 1
+                return
+            }
+            if (k == EMPTY_KEY) {
+                slideCountKeys[idx] = key
+                slideCountVals[idx] = 1
+                return
+            }
+            idx = (idx + 1) and (SLIDE_MAP_SIZE - 1)
+        }
+    }
+
+    private fun slideCountGet(key: Long): Int {
+        var idx = (key xor (key ushr 32)).toInt() and (SLIDE_MAP_SIZE - 1)
+        while (true) {
+            val k = slideCountKeys[idx]
+            if (k == key) return slideCountVals[idx]
+            if (k == EMPTY_KEY) return 0
+            idx = (idx + 1) and (SLIDE_MAP_SIZE - 1)
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -570,6 +708,7 @@ class MaiRenderer(
         showKeyHints: Boolean,
     ) {
         syncLayout()
+        if (!skinsPreloaded) preloadSkins()
         val nowNs = System.nanoTime()
         if (lastFpsStamp > 0L) {
             val frameMs = (nowNs - lastFpsStamp) / 1_000_000f
@@ -589,26 +728,38 @@ class MaiRenderer(
         val screenR = mapper.screenRadius
         val noteScale = max(0.7f, min(1.45f, settings.noteScale.toFloat().let { if (it <= 0f) 1.05f else it }))
 
-        // 1. Clear transparent canvas, optional dark glass / BGA underlay, then blit the static layer.
+        // 1. Clear only the circular glass window (the opaque static layer blitted below overwrites
+        //    everything outside it, so a full-screen CLEAR was pure overdraw), then draw the dark
+        //    glass / BGA bitmap underlay and the static layer. All clips/shader are cached per layout.
+        canvas.save()
+        canvas.clipPath(holeClip)
         canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        canvas.restore()
         if (!transparentHole) {
-            val bg = RadialGradient(
-                cx, cy, screenR,
-                intArrayOf(rgb("#13203A"), rgb("#070C18")),
-                floatArrayOf(0f, 1f), Shader.TileMode.CLAMP
-            )
-            fillPaint.shader = bg
-            fillPaint.color = Color.WHITE
-            fillPaint.alpha = 255
-            canvas.drawRect(0f, 0f, width, height, fillPaint)
-            fillPaint.shader = null
+            val sh = glassShader
+            if (sh != null) {
+                fillPaint.shader = sh
+                fillPaint.color = Color.WHITE
+                fillPaint.alpha = 255
+                canvas.drawCircle(cx, cy, screenR, fillPaint)
+                fillPaint.shader = null
+            }
 
             val bga = if (settings.showBga) bgaFrameProvider?.invoke() else null
+            if (bgaFrameProvider != null) {
+                bgaDiagTotal++
+                if (bga == null) bgaDiagNull++
+                if (bgaDiagTotal % 600 == 0) {
+                    Log.i(
+                        "MaiPerf",
+                        "bgaDiag total=$bgaDiagTotal null=$bgaDiagNull showBga=${settings.showBga} " +
+                            "dim=${settings.bgDim} w=$width h=$height"
+                    )
+                }
+            }
             if (bga != null && !bga.isRecycled) {
                 canvas.save()
-                val clip = Path()
-                clip.addCircle(cx, cy, screenR, Path.Direction.CW)
-                canvas.clipPath(clip)
+                canvas.clipPath(bgaClip)
                 val bw = bga.width.toFloat().coerceAtLeast(1f)
                 val bh = bga.height.toFloat().coerceAtLeast(1f)
                 val sc = max(width / bw, height / bh)
@@ -668,17 +819,13 @@ class MaiRenderer(
             holdsBuf.clear()
             touchBuf.clear()
             tapsBuf.clear()
-            doubleStarKeys.clear()
-            slideHeadCounts.clear()
+            java.util.Arrays.fill(slideCountKeys, EMPTY_KEY)
 
             for (n in snap.notes) {
                 when (n.kind) {
                     "Slide" -> {
                         slidesBuf.add(n)
-                        val k = "${n.button}:${Math.round(n.time * 200.0)}"
-                        val c = (slideHeadCounts[k] ?: 0) + 1
-                        slideHeadCounts[k] = c
-                        if (c >= 2) doubleStarKeys.add(k)
+                        slideCountInc(slideKey(n.button, n.time))
                     }
                     "Hold" -> holdsBuf.add(n)
                     "Touch", "TouchHold" -> touchBuf.add(n)
@@ -745,7 +892,7 @@ class MaiRenderer(
         effects: List<JudgeEffect>,
         showKeyHints: Boolean,
     ) {
-        ledFlashColor.fill(null)
+        java.util.Arrays.fill(ledFlashSet, false)
         ledFlashAlpha.fill(0f)
 
         for (eff in effects) {
@@ -755,11 +902,12 @@ class MaiRenderer(
             val alpha = max(0f, 1f - eff.age / 0.26f)
             if (alpha > ledFlashAlpha[b]) {
                 ledFlashAlpha[b] = alpha
+                ledFlashSet[b] = true
                 ledFlashColor[b] = when (eff.judgment) {
-                    "CriticalPerfect" -> "#fde047"
-                    "PerfectHigh", "PerfectLow" -> "#fb923c"
-                    "Good" -> "#4ade80"
-                    else -> "#f472b6"
+                    "CriticalPerfect" -> COL_YELLOW
+                    "PerfectHigh", "PerfectLow" -> COL_ORANGE
+                    "Good" -> COL_GREEN
+                    else -> COL_PINK
                 }
             }
         }
@@ -767,25 +915,25 @@ class MaiRenderer(
         val labelSize = max(11f, (R * 0.085f).roundToInt().toFloat())
         for (i in 0 until 8) {
             val active = (activeButtonMask and (1 shl i)) != 0
-            val flashCol = ledFlashColor[i]
-            if (!active && flashCol == null) continue
+            val hasFlash = ledFlashSet[i]
+            if (!active && !hasFlash) continue
 
             val a0 = (-Math.PI / 2 + i * (Math.PI / 4) + BTN_HALF_GAP.toDouble()).toFloat()
             val a1 = (-Math.PI / 2 + (i + 1) * (Math.PI / 4) - BTN_HALF_GAP.toDouble()).toFloat()
             val midA = (a0 + a1) * 0.5f
 
-            val path = buildCurvedButtonPath(cx, cy, R * BTN_INNER_R, R * BTN_OUTER_R, a0, a1)
-            if (flashCol != null) {
-                canvas.drawPath(path, setFillColor(rgb(flashCol), 0.38f + ledFlashAlpha[i] * 0.55f))
+            val path = buttonPaths[i] ?: buildCurvedButtonPath(cx, cy, R * BTN_INNER_R, R * BTN_OUTER_R, a0, a1)
+            if (hasFlash) {
+                canvas.drawPath(path, setFillColor(ledFlashColor[i], 0.38f + ledFlashAlpha[i] * 0.55f))
             } else {
-                canvas.drawPath(path, setFillColor(rgb("#38bdf8"), 0.85f))
+                canvas.drawPath(path, setFillColor(COL_CYAN, 0.85f))
             }
-            canvas.drawPath(path, setStrokeColor(rgb("#ffffff"), 2f))
+            canvas.drawPath(path, setStrokeColor(COL_WHITE, 2f))
 
             val labelR = R * ((BTN_INNER_R + BTN_OUTER_R) * 0.5f)
             textPaint.typeface = sansBold
             textPaint.textSize = labelSize
-            textPaint.color = rgb("#ffffff")
+            textPaint.color = COL_WHITE
             textPaint.alpha = 255
             drawTextCentered(
                 canvas,
@@ -962,33 +1110,54 @@ class MaiRenderer(
         taps: List<RenderNote>,
         holds: List<RenderNote>,
     ) {
-        val buckets = LinkedHashMap<Long, MutableList<RenderNote>>()
-        fun addNote(n: RenderNote) {
-            if (!n.isEach || n.progress < 0f || n.progress > 1.05f) return
-            val key = Math.round(n.time * 400.0)
-            buckets.getOrPut(key) { ArrayList() }.add(n)
-        }
-        for (n in taps) addNote(n)
-        for (n in holds) addNote(n)
-        if (buckets.isEmpty()) return
+        for (i in 0 until guideCount) guideBuckets[i].clear()
+        guideCount = 0
+        addEachGuides(taps)
+        addEachGuides(holds)
+        if (guideCount == 0) return
 
         val lineWidth = max(2.2f, R * 0.016f)
-        for (g in buckets.values) {
+        for (gi in 0 until guideCount) {
+            val g = guideBuckets[gi]
             if (g.size < 2) continue
             val p = g[0].progress
             val moveP = max(0f, (p - 0.25f) / 0.75f)
             val arcR = (0.25f + min(1f, moveP) * 0.75f) * R
             val alpha = min(0.88f, max(0f, p * 3.0f))
-            val buttons = g.map { it.button % 8 }.distinct().sorted()
-            for (i in 0 until buttons.size - 1) {
-                val a0 = BUTTON_ANGLES[buttons[i]]
-                val a1 = BUTTON_ANGLES[buttons[i + 1]]
-                val ccw = a1 - a0 > Math.PI.toFloat()
-                rA.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
-                val startDeg = deg(a0)
-                val sweepDeg = if (ccw) -(360f - deg(a1 - a0)) else deg(a1 - a0)
-                canvas.drawArc(rA, startDeg, sweepDeg, false, setStrokeColor(argb(alpha, 253, 224, 71), lineWidth))
+            java.util.Arrays.fill(guidePresent, false)
+            for (n in g) guidePresent[((n.button % 8) + 8) % 8] = true
+            var prev = -1
+            for (b in 0 until 8) {
+                if (!guidePresent[b]) continue
+                if (prev >= 0) {
+                    val a0 = BUTTON_ANGLES[prev]
+                    val a1 = BUTTON_ANGLES[b]
+                    val ccw = a1 - a0 > Math.PI.toFloat()
+                    rA.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
+                    val startDeg = deg(a0)
+                    val sweepDeg = if (ccw) -(360f - deg(a1 - a0)) else deg(a1 - a0)
+                    canvas.drawArc(rA, startDeg, sweepDeg, false, setStrokeColor(argb(alpha, 253, 224, 71), lineWidth))
+                }
+                prev = b
             }
+        }
+    }
+
+    private fun addEachGuides(list: List<RenderNote>) {
+        for (n in list) {
+            if (!n.isEach || n.progress < 0f || n.progress > 1.05f) continue
+            val key = Math.round(n.time * 400.0)
+            var idx = -1
+            for (i in 0 until guideCount) {
+                if (guideKeys[i] == key) { idx = i; break }
+            }
+            if (idx < 0) {
+                if (guideCount >= GUIDE_BUCKETS) continue
+                idx = guideCount++
+                guideKeys[idx] = key
+                guideBuckets[idx].clear()
+            }
+            guideBuckets[idx].add(n)
         }
     }
 
@@ -997,7 +1166,8 @@ class MaiRenderer(
     // ---------------------------------------------------------------------------------------
 
     private fun drawFallbackStar(canvas: Canvas, radius: Float, fill: Int, alpha: Float = 1f) {
-        val p = Path()
+        val p = starPath
+        p.reset()
         for (i in 0 until 10) {
             val rr = if (i % 2 == 0) radius else radius * 0.46f
             val a = (i * Math.PI / 5 - Math.PI / 2).toFloat()
@@ -1005,7 +1175,7 @@ class MaiRenderer(
         }
         p.close()
         canvas.drawPath(p, setFillColor(fill, alpha))
-        canvas.drawPath(p, setStrokeColor(rgb("#ffffff"), 2.4f, alpha))
+        canvas.drawPath(p, setStrokeColor(COL_WHITE, 2.4f, alpha))
     }
 
     private fun drawTap(
@@ -1026,7 +1196,7 @@ class MaiRenderer(
 
         if (note.isStar) {
             val size = R * 0.285f * noteScale * spawnScale
-            val isDouble = doubleStarKeys.contains("${note.button}:${Math.round(note.time * 200.0)}")
+            val isDouble = slideCountGet(slideKey(note.button, note.time)) >= 2
             val starKey: String = if (note.isBreak) {
                 if (isDouble) "star_break_double" else "star_break"
             } else if (note.isEach) {
@@ -1049,7 +1219,7 @@ class MaiRenderer(
             } else {
                 drawFallbackStar(
                     canvas, size * 0.5f,
-                    rgb(if (note.isBreak) "#ff5500" else if (note.isEach) "#facc15" else "#38bdf8"),
+                    if (note.isBreak) COL_TAP_ORANGE else if (note.isEach) COL_YELLOW else COL_CYAN,
                     alpha
                 )
             }
@@ -1072,10 +1242,10 @@ class MaiRenderer(
             val nr = size * 0.48f
             drawCircleFill(
                 canvas, px, py, nr,
-                rgb(if (note.isBreak) "#ff5500" else if (note.isEach) "#facc15" else "#ff5ca8"), alpha
+                if (note.isBreak) COL_TAP_ORANGE else if (note.isEach) COL_YELLOW else COL_TAP_PINK, alpha
             )
-            drawCircleStroke(canvas, px, py, nr, rgb("#ffffff"), max(2f, nr * 0.2f), alpha)
-            drawCircleFill(canvas, px, py, nr * 0.55f, rgb("#0f172a"), alpha)
+            drawCircleStroke(canvas, px, py, nr, COL_WHITE, max(2f, nr * 0.2f), alpha)
+            drawCircleFill(canvas, px, py, nr * 0.55f, COL_DARK, alpha)
         }
     }
 
@@ -1137,7 +1307,7 @@ class MaiRenderer(
             canvas.drawRoundRect(
                 rA, w * 0.35f, w * 0.35f,
                 setStrokeColor(
-                    if (isDropped) rgb("#94a3b8") else rgb(if (note.isEach) "#facc15" else "#ff5ca8"), 3f
+                    if (isDropped) COL_SLATE else if (note.isEach) COL_YELLOW else COL_TAP_PINK, 3f
                 )
             )
         }
@@ -1195,7 +1365,7 @@ class MaiRenderer(
         val chevH = R * 0.195f * noteScale
         val chevW = chevH * (70f / 94f)
         val baseAlpha = max(0.18f, note.slideAlpha)
-        val fallbackColor = rgb(if (note.isBreak) "#ff6b1a" else if (note.isEach) "#fde047" else "#38bdf8")
+        val fallbackColor = if (note.isBreak) COL_SLIDE_ORANGE else if (note.isEach) COL_YELLOW else COL_CYAN
 
         if (cached.wifiLeft.isNotEmpty()) {
             drawChevronList(canvas, cx, cy, R, cached.wifiLeft, note.slideClearedU, chevImg, chevW * 0.78f, chevH * 0.78f, baseAlpha * 0.85f, fallbackColor)
@@ -1220,7 +1390,7 @@ class MaiRenderer(
             } else {
                 drawFallbackStar(
                     canvas, starSize * 0.5f,
-                    rgb(if (note.isBreak) "#ff6b1a" else if (note.isEach) "#fde047" else "#38bdf8"),
+                    if (note.isBreak) COL_SLIDE_ORANGE else if (note.isEach) COL_YELLOW else COL_CYAN,
                     alpha
                 )
             }
@@ -1253,7 +1423,8 @@ class MaiRenderer(
                 drawBitmapCentered(canvas, img, 0f, 0f, w, h, a)
             } else {
                 canvas.rotate(deg(c.angle))
-                val p = Path()
+                val p = chevronPath
+                p.reset()
                 p.moveTo(-w * 0.45f, -h * 0.4f)
                 p.lineTo(w * 0.35f, 0f)
                 p.lineTo(-w * 0.45f, h * 0.4f)
@@ -1319,12 +1490,13 @@ class MaiRenderer(
                 canvas.drawBitmap(petalImg, null, rA, bmpPaint)
                 bmpPaint.alpha = 255
             } else {
-                val tri = Path()
+                val tri = touchTriPath
+                tri.reset()
                 tri.moveTo(0f, spread - petalH * 0.45f)
                 tri.lineTo(-petalW * 0.45f, spread + petalH * 0.45f)
                 tri.lineTo(petalW * 0.45f, spread + petalH * 0.45f)
                 tri.close()
-                canvas.drawPath(tri, setFillColor(rgb(if (note.isEach) "#facc15" else "#22d3ee"), petalsAlpha))
+                canvas.drawPath(tri, setFillColor(if (note.isEach) COL_YELLOW else COL_MINT, petalsAlpha))
             }
             canvas.restore()
         }
@@ -1334,7 +1506,7 @@ class MaiRenderer(
         if (ptImg != null) {
             drawBitmapCentered(canvas, ptImg, 0f, 0f, ptSize, ptSize)
         } else {
-            drawCircleFill(canvas, 0f, 0f, ptSize * 0.4f, rgb("#ffffff"))
+            drawCircleFill(canvas, 0f, 0f, ptSize * 0.4f, COL_WHITE)
         }
 
         if (isHold && (note.holdRatio > 0f || note.isHolding)) {
@@ -1343,13 +1515,13 @@ class MaiRenderer(
             val sweep = 360f * max(0.05f, note.holdRatio)
             canvas.drawArc(
                 rA, -90f, sweep, false,
-                setStrokeColor(rgb(if (note.isHolding) "#4ade80" else "#f97316"), max(4f, R * 0.028f))
+                setStrokeColor(if (note.isHolding) COL_GREEN else COL_TANGERINE, max(4f, R * 0.028f))
             )
         }
 
         if (note.hasFireworks) {
             val rr = borderSize * 0.58f
-            val pnt = setStrokeColor(rgb("#f472b6"), 2.2f)
+            val pnt = setStrokeColor(COL_PINK, 2.2f)
             pnt.pathEffect = DashPathEffect(floatArrayOf(5f, 5f), 0f)
             canvas.drawCircle(0f, 0f, rr, pnt)
             pnt.pathEffect = null
@@ -1377,23 +1549,23 @@ class MaiRenderer(
         val px = cx + eff.x * R
         val py = cy + eff.y * R
 
-        var burstColor = rgb("#fde047")
+        var burstColor = COL_YELLOW
         var judgeKey = if (eff.isBreak) "judge_cp_break" else "judge_cp"
         when (eff.judgment) {
             "PerfectHigh", "PerfectLow" -> {
-                burstColor = rgb("#fb923c")
+                burstColor = COL_ORANGE
                 judgeKey = if (eff.isBreak) "judge_p_break" else "judge_p"
             }
             "GreatHigh", "GreatMid", "GreatLow" -> {
-                burstColor = rgb("#f472b6")
+                burstColor = COL_PINK
                 judgeKey = "judge_great"
             }
             "Good" -> {
-                burstColor = rgb("#4ade80")
+                burstColor = COL_GREEN
                 judgeKey = "judge_good"
             }
             "Miss" -> {
-                burstColor = rgb("#94a3b8")
+                burstColor = COL_SLATE
                 judgeKey = "judge_miss"
             }
         }
@@ -1408,7 +1580,7 @@ class MaiRenderer(
             val pr = max(2f, R * 0.02f * (1f - t))
             for (k in 0 until 12) {
                 val a = (k / 12f) * Math.PI.toFloat() * 2f + t * 0.4f
-                val c = if (k % 2 == 0) rgb("#f472b6") else rgb("#38bdf8")
+                val c = if (k % 2 == 0) COL_PINK else COL_CYAN
                 drawCircleFill(canvas, px + cos(a) * fwR, py + sin(a) * fwR, pr, c, alpha)
             }
         }
