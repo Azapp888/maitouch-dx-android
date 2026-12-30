@@ -66,7 +66,7 @@ impl EngineSettings {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum NoteRuntime {
     Pending,
     ActiveHold {
@@ -167,6 +167,63 @@ pub struct GameEngine {
     prev_mask: u64,
     curr_mask: u64,
     last_time: f64,
+}
+
+/// Records a judgment for note `idx`: flips its runtime state to `Judged`, updates the score,
+/// emits the hit sound and pushes the visual effect. Free function (instead of a `&mut self`
+/// method) so the per-frame hot loops can hold an immutable borrow of `chart.notes[idx]` and
+/// disjoint mutable borrows of `states` / `score` / `effects` at the same time — no ChartNote
+/// clone per note per frame. Behaviour is identical to the former `GameEngine::finalize_note`.
+#[allow(clippy::too_many_arguments)]
+fn finalize_note_into(
+    states: &mut [NoteRuntime],
+    score: &mut ScoreTracker,
+    effects: &mut Vec<JudgeEffect>,
+    idx: usize,
+    note: &ChartNote,
+    j: Judgment,
+    fl: FastLate,
+    now: f64,
+    sounds: &mut Vec<SoundEvent>,
+) {
+    states[idx] = NoteRuntime::Judged {
+        judgment: j,
+        fl,
+        judged_at: now,
+    };
+    score.record(note, j, fl);
+    emit_hit_sound(note, j, sounds);
+
+    let pos = match note.kind {
+        NoteKind::Tap | NoteKind::Hold => button_pos(note.button),
+        NoteKind::Touch | NoteKind::TouchHold => {
+            note.touch_zone.map(|z| z.pos()).unwrap_or(Point2::new(0.0, 0.0))
+        }
+        NoteKind::Slide => note
+            .slide_path
+            .as_ref()
+            .and_then(|p| p.points.last().copied())
+            .unwrap_or_else(|| button_pos(note.button)),
+    };
+
+    let button_opt = match note.kind {
+        NoteKind::Tap | NoteKind::Hold => Some(note.button),
+        NoteKind::Slide => note.slide_segments.last().map(|s| s.end_btn),
+        _ => None,
+    };
+
+    effects.push(JudgeEffect {
+        x: pos.x,
+        y: pos.y,
+        label: j.display_label().to_string(),
+        judgment: j,
+        fast_late: fl,
+        is_break: note.is_break,
+        break_score: if note.is_break { j.break_classic_points() as u32 } else { 0 },
+        button: button_opt,
+        has_fireworks: note.has_fireworks && j != Judgment::Miss,
+        age: 0.0,
+    });
 }
 
 impl GameEngine {
@@ -409,28 +466,46 @@ impl GameEngine {
     }
 
     fn step_autoplay(&mut self, now: f64, dt: f64, sounds: &mut Vec<SoundEvent>) {
-        let len = self.chart.notes.len();
+        // Borrow the pieces separately so each note is read in place (`&chart.notes[i]`) instead
+        // of cloning a whole ChartNote (which owns slide path vectors) for every note every frame.
+        let Self {
+            chart,
+            states,
+            score,
+            effects,
+            ..
+        } = self;
+        let len = chart.notes.len();
         for i in 0..len {
-            let note = self.chart.notes[i].clone();
-            match &mut self.states[i] {
+            let note = &chart.notes[i];
+            match states[i] {
                 NoteRuntime::Pending => match note.kind {
                     NoteKind::Tap => {
                         if now >= note.time {
-                            self.finalize_note(i, &note, Judgment::CriticalPerfect, FastLate::Exact, now, sounds);
+                            finalize_note_into(
+                                states, score, effects, i, note,
+                                Judgment::CriticalPerfect, FastLate::Exact, now, sounds,
+                            );
                         }
                     }
                     NoteKind::Touch => {
                         if now >= note.time {
-                            self.finalize_note(i, &note, Judgment::CriticalPerfect, FastLate::Exact, now, sounds);
+                            finalize_note_into(
+                                states, score, effects, i, note,
+                                Judgment::CriticalPerfect, FastLate::Exact, now, sounds,
+                            );
                         }
                     }
                     NoteKind::Hold | NoteKind::TouchHold => {
                         if now >= note.time {
                             if note.hold_duration <= 0.05 {
-                                self.finalize_note(i, &note, Judgment::CriticalPerfect, FastLate::Exact, now, sounds);
+                                finalize_note_into(
+                                    states, score, effects, i, note,
+                                    Judgment::CriticalPerfect, FastLate::Exact, now, sounds,
+                                );
                             } else {
-                                emit_hit_sound(&note, Judgment::CriticalPerfect, sounds);
-                                self.states[i] = NoteRuntime::ActiveHold {
+                                emit_hit_sound(note, Judgment::CriticalPerfect, sounds);
+                                states[i] = NoteRuntime::ActiveHold {
                                     head_judgment: Judgment::CriticalPerfect,
                                     head_fl: FastLate::Exact,
                                     held_time: 0.0,
@@ -450,37 +525,50 @@ impl GameEngine {
                             } else {
                                 SoundEvent::Slide
                             });
-                            self.states[i] = NoteRuntime::ActiveSlide {
+                            states[i] = NoteRuntime::ActiveSlide {
                                 cleared_checkpoints: 0,
                             };
                         }
                     }
                 },
-                NoteRuntime::ActiveHold {
-                    held_time,
-                    total_active_time,
-                    is_currently_held,
-                    ..
-                } => {
-                    *held_time += dt;
-                    *total_active_time += dt;
-                    *is_currently_held = true;
+                NoteRuntime::ActiveHold { .. } => {
+                    if let NoteRuntime::ActiveHold {
+                        held_time,
+                        total_active_time,
+                        is_currently_held,
+                        ..
+                    } = &mut states[i]
+                    {
+                        *held_time += dt;
+                        *total_active_time += dt;
+                        *is_currently_held = true;
+                    }
                     if now >= note.time + note.hold_duration {
-                        self.finalize_note(i, &note, Judgment::CriticalPerfect, FastLate::Exact, now, sounds);
+                        finalize_note_into(
+                            states, score, effects, i, note,
+                            Judgment::CriticalPerfect, FastLate::Exact, now, sounds,
+                        );
                     }
                 }
-                NoteRuntime::ActiveSlide {
-                    cleared_checkpoints,
-                } => {
+                NoteRuntime::ActiveSlide { .. } => {
                     let slide_start = note.time + note.slide_delay;
                     let slide_end = slide_start + note.slide_duration;
                     let u = ((now - slide_start) / note.slide_duration.max(0.01)).clamp(0.0, 1.0);
                     if let Some(path) = &note.slide_path {
-                        *cleared_checkpoints = ((u * path.checkpoints.len() as f64).floor() as usize)
+                        let cleared = ((u * path.checkpoints.len() as f64).floor() as usize)
                             .min(path.checkpoints.len());
+                        if let NoteRuntime::ActiveSlide {
+                            cleared_checkpoints,
+                        } = &mut states[i]
+                        {
+                            *cleared_checkpoints = cleared;
+                        }
                     }
                     if now >= slide_end {
-                        self.finalize_note(i, &note, Judgment::CriticalPerfect, FastLate::Exact, now, sounds);
+                        finalize_note_into(
+                            states, score, effects, i, note,
+                            Judgment::CriticalPerfect, FastLate::Exact, now, sounds,
+                        );
                     }
                 }
                 NoteRuntime::Judged { .. } => {}
@@ -584,29 +672,45 @@ impl GameEngine {
             }
         }
 
-        // 3. Advance active Holds, activate/advance Slides, and expire missed notes
-        let len = self.chart.notes.len();
+        // 3. Advance active Holds, activate/advance Slides, and expire missed notes.
+        // Borrow the state pieces separately so each note of the (possibly multi-thousand note)
+        // chart is read in place instead of cloning a whole ChartNote (with its slide path
+        // vectors) for every note on every frame.
+        let Self {
+            chart,
+            states,
+            score,
+            effects,
+            ..
+        } = self;
+        let len = chart.notes.len();
         for i in 0..len {
-            let note = self.chart.notes[i].clone();
-            match &mut self.states[i] {
+            let note = &chart.notes[i];
+            match states[i] {
                 NoteRuntime::Pending => match note.kind {
                     NoteKind::Tap => {
                         if now - note.time > TAP_GOOD_WINDOW {
-                            self.finalize_note(i, &note, Judgment::Miss, FastLate::Late, now, sounds);
+                            finalize_note_into(
+                                states, score, effects, i, note, Judgment::Miss, FastLate::Late, now,
+                                sounds,
+                            );
                         }
                     }
                     NoteKind::Hold => {
                         if now - note.time > TAP_GOOD_WINDOW {
                             if note.hold_duration <= 0.05 {
-                                self.finalize_note(i, &note, Judgment::Miss, FastLate::Late, now, sounds);
+                                finalize_note_into(
+                                    states, score, effects, i, note, Judgment::Miss, FastLate::Late,
+                                    now, sounds,
+                                );
                             } else {
                                 // Official maimai DX behavior: missing the head of a Hold does NOT immediately
                                 // Miss! The player can still catch/hold the bar partway through until hold_end.
                                 let pressed_now = (curr_mask & (1u64 << (33 + note.button))) != 0;
                                 if pressed_now {
-                                    emit_hit_sound(&note, Judgment::Good, sounds);
+                                    emit_hit_sound(note, Judgment::Good, sounds);
                                 }
-                                self.states[i] = NoteRuntime::ActiveHold {
+                                states[i] = NoteRuntime::ActiveHold {
                                     head_judgment: Judgment::Good,
                                     head_fl: FastLate::Late,
                                     held_time: 0.0,
@@ -620,22 +724,28 @@ impl GameEngine {
                     }
                     NoteKind::Touch => {
                         if now - note.time > TOUCH_GOOD_WINDOW {
-                            self.finalize_note(i, &note, Judgment::Miss, FastLate::Late, now, sounds);
+                            finalize_note_into(
+                                states, score, effects, i, note, Judgment::Miss, FastLate::Late, now,
+                                sounds,
+                            );
                         }
                     }
                     NoteKind::TouchHold => {
                         if now - note.time > TOUCH_GOOD_WINDOW {
                             if note.hold_duration <= 0.05 {
-                                self.finalize_note(i, &note, Judgment::Miss, FastLate::Late, now, sounds);
+                                finalize_note_into(
+                                    states, score, effects, i, note, Judgment::Miss, FastLate::Late,
+                                    now, sounds,
+                                );
                             } else {
                                 let pressed_now = note
                                     .touch_zone
                                     .map(|z| (curr_mask & (1u64 << z.sensor)) != 0)
                                     .unwrap_or(false);
                                 if pressed_now {
-                                    emit_hit_sound(&note, Judgment::Good, sounds);
+                                    emit_hit_sound(note, Judgment::Good, sounds);
                                 }
-                                self.states[i] = NoteRuntime::ActiveHold {
+                                states[i] = NoteRuntime::ActiveHold {
                                     head_judgment: Judgment::Good,
                                     head_fl: FastLate::Late,
                                     held_time: 0.0,
@@ -651,21 +761,13 @@ impl GameEngine {
                         // A slide becomes interactive slightly before its travel starts
                         let allow_start = note.time + (note.slide_delay * 0.45).min(note.slide_delay);
                         if now >= allow_start {
-                            self.states[i] = NoteRuntime::ActiveSlide {
+                            states[i] = NoteRuntime::ActiveSlide {
                                 cleared_checkpoints: 0,
                             };
                         }
                     }
                 },
-                NoteRuntime::ActiveHold {
-                    head_judgment,
-                    head_fl,
-                    held_time,
-                    total_active_time,
-                    is_currently_held,
-                    ever_held,
-                    missed_head,
-                } => {
+                NoteRuntime::ActiveHold { .. } => {
                     let hold_end = note.time + note.hold_duration;
                     let pressed = match note.kind {
                         NoteKind::Hold => (curr_mask & (1u64 << (33 + note.button))) != 0,
@@ -675,78 +777,103 @@ impl GameEngine {
                             .unwrap_or(false),
                         _ => false,
                     };
-                    if pressed && !*ever_held {
-                        *ever_held = true;
-                        emit_hit_sound(&note, Judgment::Good, sounds);
-                    }
-                    // Arcade tail grace (140ms before hold_end) applies once the hold has been caught
-                    let in_tail_grace = *ever_held && (hold_end - now) <= 0.14;
-                    *is_currently_held = pressed;
-                    *total_active_time += dt;
-                    if pressed || in_tail_grace {
-                        *held_time += dt;
-                    }
-                    if now >= hold_end {
-                        let was_ever_held = *ever_held;
-                        let was_missed_head = *missed_head;
-                        let denom = note.hold_duration.max(*total_active_time).max(1e-4);
-                        let ratio = (*held_time / denom).clamp(0.0, 1.0);
-                        let hj = *head_judgment;
-                        let hfl = *head_fl;
+                    let mut finalize: Option<(Judgment, FastLate)> = None;
+                    if let NoteRuntime::ActiveHold {
+                        head_judgment,
+                        head_fl,
+                        held_time,
+                        total_active_time,
+                        is_currently_held,
+                        ever_held,
+                        missed_head,
+                    } = &mut states[i]
+                    {
+                        if pressed && !*ever_held {
+                            *ever_held = true;
+                            emit_hit_sound(note, Judgment::Good, sounds);
+                        }
+                        // Arcade tail grace (140ms before hold_end) applies once the hold has been caught
+                        let in_tail_grace = *ever_held && (hold_end - now) <= 0.14;
+                        *is_currently_held = pressed;
+                        *total_active_time += dt;
+                        if pressed || in_tail_grace {
+                            *held_time += dt;
+                        }
+                        if now >= hold_end {
+                            let was_ever_held = *ever_held;
+                            let was_missed_head = *missed_head;
+                            let denom = note.hold_duration.max(*total_active_time).max(1e-4);
+                            let ratio = (*held_time / denom).clamp(0.0, 1.0);
+                            let hj = *head_judgment;
+                            let hfl = *head_fl;
 
-                        let final_j = if !was_ever_held {
-                            Judgment::Miss
-                        } else if note.is_ex && ratio >= 0.45 {
-                            Judgment::CriticalPerfect
-                        } else if was_missed_head {
-                            // Mid-hold catch ("中途补按"): saves combo with Great or Good!
-                            if ratio >= 0.65 {
-                                Judgment::GreatLow
+                            let final_j = if !was_ever_held {
+                                Judgment::Miss
+                            } else if note.is_ex && ratio >= 0.45 {
+                                Judgment::CriticalPerfect
+                            } else if was_missed_head {
+                                // Mid-hold catch ("中途补按"): saves combo with Great or Good!
+                                if ratio >= 0.65 {
+                                    Judgment::GreatLow
+                                } else {
+                                    Judgment::Good
+                                }
+                            } else if ratio >= 0.80 {
+                                hj
+                            } else if ratio >= 0.55 {
+                                if hj.is_perfect_or_better() {
+                                    Judgment::GreatHigh
+                                } else {
+                                    hj
+                                }
                             } else {
                                 Judgment::Good
-                            }
-                        } else if ratio >= 0.80 {
-                            hj
-                        } else if ratio >= 0.55 {
-                            if hj.is_perfect_or_better() {
-                                Judgment::GreatHigh
-                            } else {
-                                hj
-                            }
-                        } else {
-                            Judgment::Good
-                        };
-                        self.finalize_note(i, &note, final_j, hfl, now, sounds);
+                            };
+                            finalize = Some((final_j, hfl));
+                        }
+                    }
+                    if let Some((j, fl)) = finalize {
+                        finalize_note_into(states, score, effects, i, note, j, fl, now, sounds);
                     }
                 }
-                NoteRuntime::ActiveSlide {
-                    cleared_checkpoints,
-                } => {
+                NoteRuntime::ActiveSlide { .. } => {
                     let slide_start = note.time + note.slide_delay;
                     let slide_end = slide_start + note.slide_duration;
 
                     if let Some(path) = &note.slide_path {
                         let total_cp = path.checkpoints.len();
-                        let prev_cleared = *cleared_checkpoints;
+                        let mut cleared = match states[i] {
+                            NoteRuntime::ActiveSlide {
+                                cleared_checkpoints,
+                            } => cleared_checkpoints,
+                            _ => 0,
+                        };
+                        let prev_cleared = cleared;
 
                         // Check if any active finger hits the next checkpoint (or skips 1 ahead, matching arcade!)
                         let radius_sq = 0.28f32 * 0.28f32;
                         let mut advanced = true;
-                        while advanced && *cleared_checkpoints < total_cp {
+                        while advanced && cleared < total_cp {
                             advanced = false;
-                            let lookahead_end = (*cleared_checkpoints + 2).min(total_cp);
-                            for cp_idx in *cleared_checkpoints..lookahead_end {
+                            let lookahead_end = (cleared + 2).min(total_cp);
+                            for cp_idx in cleared..lookahead_end {
                                 let cp = path.checkpoints[cp_idx];
                                 let hit = finger_points.iter().any(|fp| fp.dist_sq(cp) <= radius_sq);
                                 if hit {
-                                    *cleared_checkpoints = cp_idx + 1;
+                                    cleared = cp_idx + 1;
                                     advanced = true;
                                     break;
                                 }
                             }
                         }
+                        if let NoteRuntime::ActiveSlide {
+                            cleared_checkpoints,
+                        } = &mut states[i]
+                        {
+                            *cleared_checkpoints = cleared;
+                        }
 
-                        if prev_cleared == 0 && *cleared_checkpoints > 0 {
+                        if prev_cleared == 0 && cleared > 0 {
                             sounds.push(if note.is_break {
                                 SoundEvent::SlideBreak
                             } else {
@@ -755,7 +882,7 @@ impl GameEngine {
                         }
 
                         // Completed all checkpoints!
-                        if *cleared_checkpoints >= total_cp {
+                        if cleared >= total_cp {
                             let delta = now - slide_end;
                             // Wait: in arcade maimai DX, if you finish a slide very early, it's Fast Great/Good
                             let (j, fl) = judge_slide(delta, note.is_ex);
@@ -764,23 +891,22 @@ impl GameEngine {
                             } else {
                                 j
                             };
-                            self.finalize_note(i, &note, final_j, fl, now, sounds);
-                            continue;
-                        }
-
-                        // Timeout after SLIDE_GOOD_WINDOW past slide_end
-                        if now > slide_end + SLIDE_GOOD_WINDOW {
-                            let progress_ratio =
-                                (*cleared_checkpoints as f64) / (total_cp.max(1) as f64);
+                            finalize_note_into(states, score, effects, i, note, final_j, fl, now, sounds);
+                        } else if now > slide_end + SLIDE_GOOD_WINDOW {
+                            // Timeout after SLIDE_GOOD_WINDOW past slide_end
+                            let progress_ratio = (cleared as f64) / (total_cp.max(1) as f64);
                             let (j, fl) = if progress_ratio >= 0.75 {
                                 (Judgment::Good, FastLate::Late)
                             } else {
                                 (Judgment::Miss, FastLate::Late)
                             };
-                            self.finalize_note(i, &note, j, fl, now, sounds);
+                            finalize_note_into(states, score, effects, i, note, j, fl, now, sounds);
                         }
                     } else if now > slide_end + SLIDE_GOOD_WINDOW {
-                        self.finalize_note(i, &note, Judgment::Miss, FastLate::Late, now, sounds);
+                        finalize_note_into(
+                            states, score, effects, i, note, Judgment::Miss, FastLate::Late, now,
+                            sounds,
+                        );
                     }
                 }
                 NoteRuntime::Judged { .. } => {}
@@ -797,44 +923,17 @@ impl GameEngine {
         now: f64,
         sounds: &mut Vec<SoundEvent>,
     ) {
-        self.states[idx] = NoteRuntime::Judged {
-            judgment: j,
+        finalize_note_into(
+            &mut self.states,
+            &mut self.score,
+            &mut self.effects,
+            idx,
+            note,
+            j,
             fl,
-            judged_at: now,
-        };
-        self.score.record(note, j, fl);
-        emit_hit_sound(note, j, sounds);
-
-        let pos = match note.kind {
-            NoteKind::Tap | NoteKind::Hold => button_pos(note.button),
-            NoteKind::Touch | NoteKind::TouchHold => {
-                note.touch_zone.map(|z| z.pos()).unwrap_or(Point2::new(0.0, 0.0))
-            }
-            NoteKind::Slide => note
-                .slide_path
-                .as_ref()
-                .and_then(|p| p.points.last().copied())
-                .unwrap_or_else(|| button_pos(note.button)),
-        };
-
-        let button_opt = match note.kind {
-            NoteKind::Tap | NoteKind::Hold => Some(note.button),
-            NoteKind::Slide => note.slide_segments.last().map(|s| s.end_btn),
-            _ => None,
-        };
-
-        self.effects.push(JudgeEffect {
-            x: pos.x,
-            y: pos.y,
-            label: j.display_label().to_string(),
-            judgment: j,
-            fast_late: fl,
-            is_break: note.is_break,
-            break_score: if note.is_break { j.break_classic_points() as u32 } else { 0 },
-            button: button_opt,
-            has_fireworks: note.has_fireworks && j != Judgment::Miss,
-            age: 0.0,
-        });
+            now,
+            sounds,
+        );
     }
 
     fn build_render_notes(&self, now: f64) -> Vec<RenderNote> {

@@ -3,6 +3,7 @@ package com.maitouch.dx.engine
 import com.maitouch.dx.game.MaiEngine
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+import java.nio.ByteBuffer
 
 /**
  * JNI bridge to the Rust `maimai-engine` crate (`libmaimai_engine.so`, built from
@@ -70,6 +71,30 @@ class EngineBridge : MaiEngine {
         touchXY: FloatArray,
         keyButtonMask: Int,
     ): String
+
+    /**
+     * Steps one frame and writes the compact binary `FrameSnapshot` (see
+     * `crates/maimai-engine/src/snapshot_bin.rs` + `SnapshotParser.parseFrameBinary`) straight
+     * into [buffer], a little-endian **direct** ByteBuffer. No Java String / JSON is created.
+     *
+     * @return bytes written (> 0); `-needed` when [buffer] capacity is below the worst-case
+     *         snapshot size for the loaded chart (the engine is NOT stepped in that case, so the
+     *         caller can grow the buffer and call again); `0` only if the native call failed
+     *         (an exception is thrown in that case).
+     */
+    external override fun stepInto(
+        songTime: Double,
+        dt: Double,
+        touchXY: FloatArray,
+        keyButtonMask: Int,
+        buffer: ByteBuffer,
+    ): Int
+
+    /**
+     * Native per-frame profiling counters as JSON (`calls`, `binary_calls`, `input_avg_ms`,
+     * `step_avg_ms`, `encode_avg_ms`, max values, `bytes_avg`, `bytes_max`). Reading resets them.
+     */
+    external override fun getPerfStats(): String
 
     /** Drops the loaded song/chart state and re-creates the engine singleton. */
     external override fun release()

@@ -2,6 +2,8 @@ package com.maitouch.dx.game
 
 import android.util.Log
 import com.maitouch.dx.data.PlayerSettings
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Frame driver for the Rust judgment engine (web: MaiApp.frameLoop in src/main.ts).
@@ -9,11 +11,17 @@ import com.maitouch.dx.data.PlayerSettings
  * Every vsync frame the render thread calls [step] with the measured frame delta:
  *
  *   songTime = audio clock (authoritative — never accumulated locally)
- *   json     = engine.step(songTime, dt * playbackSpeed, touchXY, keyButtonMask)   // FrameSnapshot
+ *   snapshot = engine.stepInto(songTime, dt * playbackSpeed, touchXY, keyButtonMask, directBuffer)
+ *              // compact binary FrameSnapshot decoded by SnapshotParser.parseFrameBinary;
+ *              // engines without stepInto (or older .so) fall back to step() -> JSON
  *   snapshot → renderer + sound events + optional Compose HUD callback
  *
  * A-B section loop, auto-prime frames while paused, "run finished" notification and slide path
  * refresh all live here so the view / UI never talk to the engine directly.
+ *
+ * Threading: [step] is called from the render thread only. [engineLock] is held just for the
+ * native engine call + snapshot decode; audio/HUD callbacks run after it is released, so the UI
+ * thread (seek / settings / chart switch) never waits on Compose state updates.
  */
 class GameLoop(
     engine: MaiEngine? = null,
@@ -24,6 +32,12 @@ class GameLoop(
     private val engineLock = Any()
 
     @Volatile var engine: MaiEngine? = engine
+
+    // ---- binary snapshot fast path (render-thread only) ----
+    /** Reused little-endian direct ByteBuffer for `stepInto`; grown when a chart needs more. */
+    private var snapshotBuffer: ByteBuffer? = null
+    /** Set once an engine reports that `stepInto` is unsupported (keeps using the JSON path). */
+    private var binaryUnsupported: Boolean = false
 
     /** Settings are forwarded to the engine on every change (web: applyEngineSettings). */
     @Volatile var settings: PlayerSettings = PlayerSettings.DEFAULT
@@ -104,6 +118,7 @@ class GameLoop(
             lastSongTime = 0.0
             finishedForRun = false
             lastStepEngine = e
+            binaryUnsupported = false
             primeLocked(e, 0.0)
             return info
         }
@@ -118,6 +133,7 @@ class GameLoop(
             e.seek(0.0)
             lastSongTime = 0.0
             finishedForRun = false
+            binaryUnsupported = false
             primeLocked(e, 0.0)
             return info
         }
@@ -169,12 +185,90 @@ class GameLoop(
 
     private fun primeLocked(e: MaiEngine, timeSec: Double) {
         try {
-            val snap = SnapshotParser.parseFrame(e.step(timeSec, 0.0, EMPTY_TOUCHES, 0))
+            val snap = stepSnapshotLocked(e, timeSec, 0.0, EMPTY_TOUCHES, 0, profiled = false)
             lastSnapshot = snap
             lastSongTime = timeSec
         } catch (t: Throwable) {
             Log.e(TAG, "primeAt failed", t)
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Snapshot acquisition (caller holds engineLock)
+    // ---------------------------------------------------------------------------------------
+
+    /**
+     * Steps the engine once and decodes the resulting [FrameSnapshot].
+     *
+     * Fast path: [MaiEngine.stepInto] writes the compact binary snapshot straight into a reused
+     * direct ByteBuffer (no Java String / JSON); [SnapshotParser.parseFrameBinary] decodes it.
+     * If the native library predates `stepInto` (returns 0) the loop switches permanently to the
+     * JSON [MaiEngine.step] + [SnapshotParser.parseFrame] path for this engine instance. A
+     * negative return means "buffer too small" — the engine was NOT stepped, so growing the
+     * buffer and retrying is safe.
+     */
+    private fun stepSnapshotLocked(
+        e: MaiEngine,
+        songTime: Double,
+        dt: Double,
+        touchXY: FloatArray,
+        keyMask: Int,
+        profiled: Boolean,
+    ): FrameSnapshot {
+        if (!binaryUnsupported) {
+            val buf = ensureSnapshotBuffer(0)
+            val t0 = System.nanoTime()
+            val n = e.stepInto(songTime, dt, touchXY, keyMask, buf)
+            val t1 = System.nanoTime()
+            if (n > 0) {
+                val snap = SnapshotParser.parseFrameBinary(buf, n)
+                if (profiled) {
+                    FrameProfiler.record(t1 - t0, System.nanoTime() - t1, n, snap.notes.size, binary = true)
+                }
+                return snap
+            }
+            if (n < 0) {
+                // Buffer too small for the worst-case snapshot of the loaded chart. The native
+                // side reported the requirement without stepping the engine.
+                val grown = ensureSnapshotBuffer(-n + SNAPSHOT_BUFFER_SLACK_BYTES)
+                val t2 = System.nanoTime()
+                val n2 = e.stepInto(songTime, dt, touchXY, keyMask, grown)
+                val t3 = System.nanoTime()
+                if (n2 > 0) {
+                    val snap = SnapshotParser.parseFrameBinary(grown, n2)
+                    if (profiled) {
+                        FrameProfiler.record(t3 - t2, System.nanoTime() - t3, n2, snap.notes.size, binary = true)
+                    }
+                    return snap
+                }
+                if (n2 < 0) {
+                    throw IllegalStateException(
+                        "stepInto buffer still too small after growing to ${grown.capacity()} bytes (need ${-n2})"
+                    )
+                }
+            }
+            // n == 0: engine implementation does not provide the binary protocol.
+            binaryUnsupported = true
+            Log.i(TAG, "binary FrameSnapshot protocol unavailable; using JSON step()")
+        }
+        val t0 = System.nanoTime()
+        val json = e.step(songTime, dt, touchXY, keyMask)
+        val t1 = System.nanoTime()
+        val snap = SnapshotParser.parseFrame(json)
+        if (profiled) {
+            FrameProfiler.record(t1 - t0, System.nanoTime() - t1, json.length, snap.notes.size, binary = false)
+        }
+        return snap
+    }
+
+    /** Returns the reused direct snapshot buffer, (re)allocating it if it is smaller than [minCapacity]. */
+    private fun ensureSnapshotBuffer(minCapacity: Int): ByteBuffer {
+        val current = snapshotBuffer
+        if (current != null && current.capacity() >= minCapacity) return current
+        val capacity = maxOf(minCapacity, INITIAL_SNAPSHOT_BUFFER_BYTES)
+        val fresh = ByteBuffer.allocateDirect(capacity).order(ByteOrder.LITTLE_ENDIAN)
+        snapshotBuffer = fresh
+        return fresh
     }
 
     /** Call before restarting a run / re-entering the playfield so onFinished can fire again. */
@@ -206,10 +300,18 @@ class GameLoop(
         val dt = if (frameDt.isFinite()) frameDt.coerceIn(0.001, 0.05) else (1.0 / 60.0)
         val pref = settings
 
+        // Engine lock scope: only the native step + snapshot decode. Audio/HUD callbacks are
+        // dispatched after the lock is released (see below) so the UI thread never blocks on
+        // Compose state updates / onFrame handlers while holding engineLock.
+        var snapshotOut: FrameSnapshot? = null
+        var loopRestartAt: Double? = null
+        var loopConfigured = false
         synchronized(engineLock) {
             if (engine !== lastStepEngine) {
-                // Engine instance changed: re-apply settings once.
+                // Engine instance changed: re-apply settings once, retry the binary protocol.
                 lastStepEngine = e
+                binaryUnsupported = false
+                snapshotBuffer = null
                 try {
                     e.updateSettings(pref.toEngineJson())
                 } catch (t: Throwable) {
@@ -223,61 +325,70 @@ class GameLoop(
             // A-B section loop (web: frameLoop) — rewind engine + ask host to re-seek audio.
             val a = loopA
             val b = loopB
+            loopConfigured = a != null
             if (a != null && b != null && b > a + 0.5 && songTime >= b) {
                 songTime = a
                 e.seek(a)
                 lastSongTime = a
-                try {
-                    onLoopRestart(a)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "onLoopRestart threw", t)
-                }
+                loopRestartAt = a
             }
 
             val touchXY = input.flatTouchXY()
             val keyMask = input.keyButtonMask
 
-            val json = try {
-                e.step(songTime, dt * pref.playbackSpeed, touchXY, keyMask)
+            val snap = try {
+                stepSnapshotLocked(e, songTime, dt * pref.playbackSpeed, touchXY, keyMask, profiled = true)
             } catch (t: Throwable) {
                 Log.e(TAG, "engine.step failed", t)
-                return lastSnapshot
-            }
-            val snap = try {
-                SnapshotParser.parseFrame(json)
-            } catch (t: Throwable) {
-                Log.e(TAG, "FrameSnapshot parse failed", t)
                 return lastSnapshot
             }
 
             lastSongTime = songTime
             lastSnapshot = snap
-
-            // Dispatch sound events first so SFX latency is minimal.
-            if (snap.sounds.isNotEmpty()) {
-                try {
-                    onSounds(snap.sounds)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "onSounds threw", t)
-                }
-            }
-            try {
-                onFrame(snap)
-            } catch (t: Throwable) {
-                Log.e(TAG, "onFrame threw", t)
-            }
-
-            // Auto-open Result at the end of a full run (web: snap.finished && loopA === null).
-            if (snap.finished && a == null && !finishedForRun) {
-                finishedForRun = true
-                try {
-                    onFinished(snap)
-                } catch (t: Throwable) {
-                    Log.e(TAG, "onFinished threw", t)
-                }
-            }
-            return snap
+            snapshotOut = snap
         }
+        val snap = snapshotOut ?: return lastSnapshot
+
+        loopRestartAt?.let { restartAt ->
+            try {
+                onLoopRestart(restartAt)
+            } catch (t: Throwable) {
+                Log.e(TAG, "onLoopRestart threw", t)
+            }
+        }
+
+        // Dispatch sound events first so SFX latency is minimal.
+        if (snap.sounds.isNotEmpty()) {
+            try {
+                onSounds(snap.sounds)
+            } catch (t: Throwable) {
+                Log.e(TAG, "onSounds threw", t)
+            }
+        }
+        try {
+            onFrame(snap)
+        } catch (t: Throwable) {
+            Log.e(TAG, "onFrame threw", t)
+        }
+
+        // Auto-open Result at the end of a full run (web: snap.finished && loopA === null).
+        if (snap.finished && !loopConfigured && !finishedForRun) {
+            finishedForRun = true
+            try {
+                onFinished(snap)
+            } catch (t: Throwable) {
+                Log.e(TAG, "onFinished threw", t)
+            }
+        }
+        // Aggregated per-frame timing log every N stepped frames (debug builds only).
+        if (FrameProfiler.enabled) {
+            try {
+                FrameProfiler.maybeLog(e)
+            } catch (_: Throwable) {
+                // profiling must never disturb the frame loop
+            }
+        }
+        return snap
     }
 
     /** Releases the native engine (call from Activity.onDestroy). */
@@ -289,11 +400,17 @@ class GameLoop(
                 Log.e(TAG, "engine.release failed", t)
             }
             lastStepEngine = null
+            binaryUnsupported = false
+            snapshotBuffer = null
         }
     }
 
     companion object {
         private const val TAG = "MaiGameLoop"
         private val EMPTY_TOUCHES = FloatArray(0)
+
+        /** Initial direct snapshot buffer; grown on demand via the native `-needed` report. */
+        private const val INITIAL_SNAPSHOT_BUFFER_BYTES = 16 * 1024
+        private const val SNAPSHOT_BUFFER_SLACK_BYTES = 4096
     }
 }

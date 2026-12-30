@@ -2,6 +2,8 @@ pub mod engine;
 pub mod geometry;
 pub mod scoring;
 pub mod simai;
+// Compact binary FrameSnapshot encoding for the Android `stepInto(ByteBuffer)` fast path.
+pub mod snapshot_bin;
 
 #[cfg(any(feature = "android", target_os = "android"))]
 pub mod jni_bridge;
